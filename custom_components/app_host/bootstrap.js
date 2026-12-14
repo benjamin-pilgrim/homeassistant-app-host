@@ -1,0 +1,241 @@
+// app-host/bootstrap
+const home = document.querySelector("home-assistant");
+const live = new Set();
+const owned = new Set();
+const catalog = new Map();
+const modules = new Map();
+const legacy = new Set();
+const picker = (window.customCards ??= []);
+
+async function get(path) {
+  const response = await home.hass.fetchWithAuth(`/api/app_host/${path}`, {
+    cache: "no-store",
+    redirect: "error",
+  });
+  if (!response.ok) throw new Error(`App Host: HTTP ${response.status}`);
+  return response;
+}
+
+function asset(app, name) {
+  if (!/^[a-z][a-z0-9_-]*$/.test(name)) throw Error("Invalid asset alias");
+  return get(`assets/${app.id}/${app.revision}/${name}`);
+}
+
+async function load(app) {
+  const bytes = await (await asset(app, "entry")).arrayBuffer();
+  const url = URL.createObjectURL(
+    new Blob([bytes], { type: "text/javascript" }),
+  );
+  try {
+    return await import(url);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function bundle(app) {
+  if (!modules.has(app)) {
+    modules.set(
+      app,
+      load(app).catch((error) => {
+        modules.delete(app);
+        throw error;
+      }),
+    );
+  }
+  return modules.get(app);
+}
+
+function context(host, app, container) {
+  const listeners = new Set();
+  const controller = new AbortController();
+  const ctx = {
+    id: app.id,
+    element: host.localName,
+    signal: controller.signal,
+    get hass() {
+      return host.hass;
+    },
+    get config() {
+      return host.config;
+    },
+    get narrow() {
+      return host.narrow;
+    },
+    get route() {
+      return host.route;
+    },
+    asset: (name) => asset(app, name),
+    subscribe(fn, callback) {
+      if (typeof fn === "string") {
+        const entity = fn;
+        let last = Symbol();
+        fn = () => {
+          const state = host.hass.states[entity];
+          if (state !== last) callback((last = state));
+        };
+        fn();
+      }
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+  return {
+    ctx,
+    container,
+    update() {
+      for (const fn of listeners) fn();
+    },
+    dispose() {
+      controller.abort();
+      listeners.clear();
+      try {
+        this.cleanup?.();
+      } catch (error) {
+        console.error(error);
+      }
+      container.remove();
+    },
+  };
+}
+
+class AppElement extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+  }
+  setConfig(value) {
+    this.config = value;
+    this.sync();
+  }
+  set panel(value) {
+    this.setConfig(value?.config);
+  }
+  set hass(value) {
+    this._hass = value;
+    this.sync();
+  }
+  get hass() {
+    return this._hass;
+  }
+  set narrow(value) {
+    this._narrow = value;
+    this.current?.update();
+  }
+  get narrow() {
+    return this._narrow;
+  }
+  set route(value) {
+    this._route = value;
+    this.current?.update();
+  }
+  get route() {
+    return this._route;
+  }
+  connectedCallback() {
+    live.add(this);
+    this.sync();
+  }
+  disconnectedCallback() {
+    live.delete(this);
+    this.target = undefined;
+    this.current?.dispose();
+    this.current = undefined;
+  }
+  sync() {
+    if (!this.isConnected || !this.hass || !this.config) return;
+    const panel = this.localName === "app-host-panel";
+    const app = panel
+      ? catalog.get(this.config.appId)
+      : [...catalog.values()].find((a) =>
+          a.cards.some((c) => c.element === this.localName),
+        );
+    if (!app || (panel && !app.panel)) {
+      this.current?.dispose();
+      this.current = this.target = undefined;
+      this.shadowRoot.textContent = "App unavailable";
+      return;
+    }
+    if (this.target === app) {
+      this.current?.update();
+      return;
+    }
+    this.target = app;
+    this.start(app);
+  }
+  async start(app) {
+    let next;
+    try {
+      const mod = await bundle(app);
+      if (this.target !== app) return;
+      const mount = mod.mount ?? mod.default;
+      if (typeof mount !== "function")
+        throw Error("Bundle must export mount(container, context)");
+      const container = document.createElement("div");
+      next = context(this, app, container);
+      container.hidden = true;
+      this.shadowRoot.append(container);
+      next.cleanup = await mount(container, next.ctx);
+      if (this.target !== app) {
+        next.dispose();
+        return;
+      }
+      this.current?.dispose();
+      this.current = next;
+      container.hidden = false;
+      this.shadowRoot.replaceChildren(container);
+      next.update();
+    } catch (error) {
+      next?.dispose();
+      console.error(`App Host: ${app.id}`, error);
+      if (!this.current && this.target === app)
+        this.shadowRoot.textContent = "App failed to load";
+    }
+  }
+}
+
+async function refresh() {
+  const apps = await (await get("apps")).json();
+  for (const [id, old] of catalog) {
+    if (!apps.some((a) => a.id === id && a.revision === old.revision)) {
+      modules.delete(old);
+      catalog.delete(id);
+    }
+  }
+  for (let i = picker.length - 1; i >= 0; i--) {
+    if (owned.has(picker[i].type)) picker.splice(i, 1);
+  }
+  const eager = [];
+  for (const app of apps) {
+    if (!catalog.has(app.id)) catalog.set(app.id, app);
+    if (app.module && !legacy.has(app.id)) {
+      eager.push(bundle(catalog.get(app.id)).then(() => legacy.add(app.id)));
+    }
+    for (const card of app.cards) {
+      if (!customElements.get(card.element)) {
+        owned.add(card.element);
+        customElements.define(card.element, class extends AppElement {});
+      }
+      if (owned.has(card.element)) {
+        picker.push({
+          type: card.element,
+          name: card.name ?? app.name,
+          description: card.description,
+        });
+      }
+    }
+  }
+  for (const el of live) el.sync();
+  for (const result of await Promise.allSettled(eager)) {
+    if (result.status === "rejected") console.error(result.reason);
+  }
+}
+
+let pending = Promise.resolve();
+function reload() {
+  return (pending = pending.then(refresh).catch(console.error));
+}
+customElements.define("app-host-panel", AppElement);
+home.hass.connection.addEventListener("ready", reload);
+await home.hass.connection.subscribeEvents(reload, "app_host_changed");
+await reload();

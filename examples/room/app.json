@@ -1,0 +1,6 @@
+{
+  "id": "room",
+  "name": "Room",
+  "panel": { "path": "app-room", "icon": "mdi:home" },
+  "cards": [{ "element": "app-room-card", "name": "Room state" }]
+}

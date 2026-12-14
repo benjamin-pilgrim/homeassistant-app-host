@@ -1,0 +1,12 @@
+{
+  "domain": "app_host",
+  "name": "App Host",
+  "codeowners": ["@benjamin-pilgrim"],
+  "config_flow": true,
+  "dependencies": ["http", "frontend", "lovelace", "panel_custom"],
+  "documentation": "https://github.com/benjamin-pilgrim/homeassistant-app-host",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

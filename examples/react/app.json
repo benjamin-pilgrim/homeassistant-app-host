@@ -1,0 +1,5 @@
+{
+  "type": "card",
+  "name": "Light control",
+  "element": "app-light-card"
+}

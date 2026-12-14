@@ -1,0 +1,3 @@
+reload:
+  name: Reload apps
+  description: Rescan the apps directory and notify connected dashboards.
