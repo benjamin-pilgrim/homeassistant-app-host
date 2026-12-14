@@ -13,7 +13,9 @@ from homeassistant.components.lovelace import LOVELACE_DATA
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.service import async_register_admin_service
 
+from .deploy import Deploy
 from .discovery import scan
+from .preview import PreviewView, expire
 
 DOMAIN = "app_host"
 LOGGER = logging.getLogger(__name__)
@@ -43,12 +45,21 @@ class PrivateView(HomeAssistantView):
     def visible(self, request):
         if not request.headers.get("Authorization", "").startswith("Bearer "):
             raise web.HTTPUnauthorized()
-        admin = request[KEY_HASS_USER].is_admin
-        return {
+        user = request[KEY_HASS_USER]
+        result = {
             key: app
             for key, app in self.host.apps.items()
-            if admin or not app.info["admin_only"]
+            if user.is_admin or not app.info["admin_only"]
         }
+        if user.is_admin:
+            for (owner, key), preview in self.host.previews.items():
+                if (
+                    owner == user.id
+                    and key in result
+                    and preview.base == result[key].info["revision"]
+                ):
+                    result[key] = preview.app
+        return result
 
 
 class Catalog(PrivateView):
@@ -96,6 +107,7 @@ class Host:
         self.root = Path(hass.config.path("apps"))
         self.lock = asyncio.Lock()
         self.apps = {}
+        self.previews = {}
         self.errors = {}
         self.panels = {}
         self.pending = None
@@ -105,6 +117,7 @@ class Host:
         async with self.lock:
             if event is not None and not self.cancel:
                 return
+            expire(self)
             apps, errors = await self.hass.async_add_executor_job(
                 scan, self.root, self.apps
             )
@@ -178,6 +191,7 @@ class Host:
                     )
                     self.panels[path] = spec
             self.apps = apps
+            expire(self)
             self.hass.bus.async_fire("app_host_changed")
 
     async def install(self):
@@ -207,6 +221,7 @@ class Host:
             for path in self.panels:
                 frontend.async_remove_panel(self.hass, path)
             self.apps.clear()
+            self.previews.clear()
             self.panels.clear()
             self.hass.bus.async_fire("app_host_changed")
         resources = self.hass.data[LOVELACE_DATA].resources
@@ -223,6 +238,8 @@ async def async_setup(hass, config):
     hass.http.register_view(Runtime(host))
     hass.http.register_view(Catalog(host))
     hass.http.register_view(Asset(host))
+    hass.http.register_view(Deploy(host))
+    hass.http.register_view(PreviewView(host))
     return True
 
 

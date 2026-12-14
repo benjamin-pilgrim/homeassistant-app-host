@@ -83,6 +83,9 @@ function context(host, app, container) {
   return {
     ctx,
     container,
+    setRevision(next) {
+      app = next;
+    },
     update() {
       for (const fn of listeners) fn();
     },
@@ -177,11 +180,22 @@ class AppElement extends HTMLElement {
     try {
       const mod = await bundle(app);
       if (this.target !== app) return;
+      if (
+        app.production &&
+        mod.appHostRefresh &&
+        this.current?.refresh === mod.appHostRefresh
+      ) {
+        this.current.setRevision(app);
+        mod.appHostRefresh();
+        this.current.update();
+        return;
+      }
       const mount = mod.mount ?? mod.default;
       if (typeof mount !== "function")
         throw Error("Bundle must export mount(container, context)");
       const container = document.createElement("div");
       next = context(this, app, container);
+      next.refresh = app.production && mod.appHostRefresh;
       container.hidden = true;
       this.shadowRoot.append(container);
       next.cleanup = await mount(container, next.ctx);
