@@ -2,6 +2,9 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
+  useMemo,
+  useState,
   useSyncExternalStore,
   type ComponentType,
 } from "react";
@@ -16,6 +19,11 @@ export interface Entity {
 }
 export interface Hass {
   states: Record<string, Entity | undefined>;
+  areas: Record<string, { area_id: string; name: string }>;
+  devices: Record<
+    string,
+    { id: string; name: string | null; area_id: string | null }
+  >;
   user: { id: string; name: string; is_admin: boolean };
   themes: { darkMode: boolean };
   locale: { language: string };
@@ -72,6 +80,48 @@ export const useHass = <T extends Hass = Hass>() =>
   useSelect((ctx) => ctx.hass as T);
 export const useEntity = (id: string) =>
   useSelect((ctx) => ctx.hass.states[id]);
+export function useEntities(ids: readonly string[]) {
+  const key = JSON.stringify(ids);
+  const select = useMemo(() => {
+    const names: string[] = JSON.parse(key);
+    let last: (Entity | undefined)[] | undefined;
+    return ({ hass }: AppContext) => {
+      if (!last || names.some((name, i) => last![i] !== hass.states[name])) {
+        last = names.map((name) => hass.states[name]);
+      }
+      return last;
+    };
+  }, [key]);
+  return useSelect(select);
+}
+export const useAreas = () => useSelect((ctx) => ctx.hass.areas);
+export const useDevices = () => useSelect((ctx) => ctx.hass.devices);
+export const useRoute = () => useSelect((ctx) => ctx.route);
+export function useAsset(name: string, mime: string) {
+  const ctx = useApp();
+  const [result, setResult] = useState<{ url?: string; error?: unknown }>({});
+  useEffect(() => {
+    let active = true;
+    let url: string | undefined;
+    setResult({});
+    ctx
+      .asset(name)
+      .then((r) => r.arrayBuffer())
+      .then((bytes) => {
+        if (!active) return;
+        url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        setResult({ url });
+      })
+      .catch((error) => {
+        if (active) setResult({ error });
+      });
+    return () => {
+      active = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [ctx, name, mime]);
+  return result;
+}
 export const useConfig = <T = AppContext["config"],>() =>
   useSelect((ctx) => ctx.config as T);
 export const useUser = () => useSelect((ctx) => ctx.hass.user);

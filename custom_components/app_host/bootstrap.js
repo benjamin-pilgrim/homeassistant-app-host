@@ -133,6 +133,15 @@ class AppElement extends HTMLElement {
     return this._route;
   }
   connectedCallback() {
+    // HA can populate a panel before our authenticated module has finished loading.
+    // Replay own properties through the prototype setters after custom element upgrade.
+    for (const key of ["panel", "hass", "narrow", "route"]) {
+      if (Object.hasOwn(this, key)) {
+        const value = this[key];
+        delete this[key];
+        this[key] = value;
+      }
+    }
     live.add(this);
     this.sync();
   }
