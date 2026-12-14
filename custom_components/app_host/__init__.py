@@ -15,7 +15,7 @@ from homeassistant.helpers.service import async_register_admin_service
 
 from .deploy import Deploy
 from .discovery import scan
-from .preview import PreviewView, expire
+from .preview import PreviewView, expire, remove
 
 DOMAIN = "app_host"
 LOGGER = logging.getLogger(__name__)
@@ -52,13 +52,9 @@ class PrivateView(HomeAssistantView):
             if user.is_admin or not app.info["admin_only"]
         }
         if user.is_admin:
-            for (owner, key), preview in self.host.previews.items():
-                if (
-                    owner == user.id
-                    and key in result
-                    and preview.base == result[key].info["revision"]
-                ):
-                    result[key] = preview.app
+            for (owner, _), preview in self.host.previews.items():
+                if owner == user.id:
+                    result[preview.app.info["id"]] = preview.app
         return result
 
 
@@ -221,7 +217,8 @@ class Host:
             for path in self.panels:
                 frontend.async_remove_panel(self.hass, path)
             self.apps.clear()
-            self.previews.clear()
+            for key in list(self.previews):
+                remove(self, key)
             self.panels.clear()
             self.hass.bus.async_fire("app_host_changed")
         resources = self.hass.data[LOVELACE_DATA].resources

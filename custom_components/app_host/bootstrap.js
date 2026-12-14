@@ -50,14 +50,14 @@ function context(host, app, container) {
   const listeners = new Set();
   const controller = new AbortController();
   const ctx = {
-    id: app.id,
-    element: host.localName,
+    id: app.sourceId ?? app.id,
+    element: app.preview?.element ?? host.localName,
     signal: controller.signal,
     get hass() {
       return host.hass;
     },
     get config() {
-      return host.config;
+      return host.previewConfig ?? host.config;
     },
     get narrow() {
       return host.narrow;
@@ -157,11 +157,14 @@ class AppElement extends HTMLElement {
   sync() {
     if (!this.isConnected || !this.hass || !this.config) return;
     const panel = this.localName === "app-host-panel";
-    const app = panel
+    let app = panel
       ? catalog.get(this.config.appId)
       : [...catalog.values()].find((a) =>
           a.cards.some((c) => c.element === this.localName),
         );
+    const selected = new URLSearchParams(location.search).get("app-preview");
+    const override = selected && catalog.get("@" + selected);
+    if (app && override?.sourceId === app.id) app = override;
     if (!app || (panel && !app.panel)) {
       this.current?.dispose();
       this.current = this.target = undefined;
@@ -178,16 +181,37 @@ class AppElement extends HTMLElement {
   async start(app) {
     let next;
     try {
+      if (
+        app.preview &&
+        this.localName === "app-host-panel" &&
+        this.config.appId === app.id
+      ) {
+        const { dashboard, element, config } = app.preview;
+        let value = config ?? { appId: app.sourceId };
+        if (dashboard) {
+          const source = await this.hass.callWS({
+            type: "lovelace/config",
+            url_path: dashboard,
+          });
+          value = source.views
+            .flatMap((v) => v.cards ?? [])
+            .find((c) => c.type === "custom:" + element);
+          if (!value) throw Error(`No ${element} card on ${dashboard}`);
+        }
+        if (this.target !== app) return;
+        this.previewConfig = value;
+      } else this.previewConfig = undefined;
       const mod = await bundle(app);
       if (this.target !== app) return;
       if (
-        app.production &&
+        app.preview &&
         mod.appHostRefresh &&
         this.current?.refresh === mod.appHostRefresh
       ) {
         this.current.setRevision(app);
         mod.appHostRefresh();
         this.current.update();
+        this.toolbar(app);
         return;
       }
       const mount = mod.mount ?? mod.default;
@@ -195,7 +219,7 @@ class AppElement extends HTMLElement {
         throw Error("Bundle must export mount(container, context)");
       const container = document.createElement("div");
       next = context(this, app, container);
-      next.refresh = app.production && mod.appHostRefresh;
+      next.refresh = app.preview && mod.appHostRefresh;
       container.hidden = true;
       this.shadowRoot.append(container);
       next.cleanup = await mount(container, next.ctx);
@@ -208,12 +232,37 @@ class AppElement extends HTMLElement {
       container.hidden = false;
       this.shadowRoot.replaceChildren(container);
       next.update();
+      this.toolbar(app);
     } catch (error) {
       next?.dispose();
       console.error(`App Host: ${app.id}`, error);
       if (!this.current && this.target === app)
         this.shadowRoot.textContent = "App failed to load";
+      if (this.target === app) this.toolbar(app, String(error));
     }
+  }
+  toolbar(app, error = app.error) {
+    this.bar?.remove();
+    if (!app.preview) return;
+    const bar = (this.bar = document.createElement("div"));
+    bar.style.cssText =
+      "position:fixed;right:12px;bottom:14px;z-index:9999;background:#172132;color:white;padding:10px;border-radius:10px;font:13px system-ui;max-width:85vw";
+    bar.textContent = `Dev · ${app.sourceId} · ${app.revision.slice(0, 7)} `;
+    const button = document.createElement("button");
+    button.textContent = "Remount";
+    button.onclick = () => {
+      if (this.current) this.current.refresh = null;
+      this.start(app);
+    };
+    bar.append(button);
+    if (error) {
+      const pre = document.createElement("pre");
+      pre.style.cssText =
+        "white-space:pre-wrap;overflow:auto;max-height:40vh;color:#ffaaaa";
+      pre.textContent = error;
+      bar.append(pre);
+    }
+    this.shadowRoot.append(bar);
   }
 }
 
@@ -230,6 +279,13 @@ async function refresh() {
   }
   const eager = [];
   for (const app of apps) {
+    if (app.preview && catalog.has(app.id)) {
+      const previous = catalog.get(app.id);
+      if (previous.error !== app.error) {
+        previous.error = app.error;
+        for (const el of live) if (el.target === previous) el.toolbar(previous);
+      }
+    }
     if (!catalog.has(app.id)) catalog.set(app.id, app);
     if (app.module && !legacy.has(app.id)) {
       eager.push(bundle(catalog.get(app.id)).then(() => legacy.add(app.id)));
@@ -259,6 +315,10 @@ function reload() {
   return (pending = pending.then(refresh).catch(console.error));
 }
 customElements.define("app-host-panel", AppElement);
+for (const event of ["location-changed", "popstate"])
+  window.addEventListener(event, () => {
+    for (const el of live) el.sync();
+  });
 home.hass.connection.addEventListener("ready", reload);
 await home.hass.connection.subscribeEvents(reload, "app_host_changed");
 await reload();

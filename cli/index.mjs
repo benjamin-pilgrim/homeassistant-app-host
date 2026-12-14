@@ -9,11 +9,11 @@ import { randomUUID } from "node:crypto";
 import { fastRefresh } from "./refresh.mjs";
 
 const help = `app-host dev | deploy | list
-  dev      Preview React edits with Fast Refresh for your admin account
+  dev      Preview React edits on a temporary dashboard (--in-place for appHost.path)
   deploy   Build once and publish
   list     Show installed apps and revisions
 Use HA_URL or package.json appHost.url. Sign in via the printed link
-or set HA_TOKEN for unattended deployment. Requires App Host >=0.2.0.`;
+or set HA_TOKEN for unattended deployment. Requires App Host >=0.3.0.`;
 
 function collect(output) {
   const apps = new Map();
@@ -92,8 +92,10 @@ async function main() {
       return;
     }
     const revisions = new Map(
-      catalog.map((a) => [a.id, a.production ?? a.revision]),
+      catalog.filter((a) => !a.preview).map((a) => [a.id, a.revision]),
     );
+    if (dev && process.argv.includes("--in-place") && !config.path)
+      throw Error("Set appHost.path to the production dashboard path");
     const vite = await import(
       pathToFileURL(createRequire(pkg).resolve("vite")).href
     );
@@ -114,8 +116,28 @@ async function main() {
             if (!app.manifest) continue;
             const path = `preview/${id}`;
             const fields = { session: sessionId, revision: revisions.get(id) };
-            await session.request(path, { ...fields, code: app.code });
+            const preview = {
+              element: app.manifest.element ?? app.manifest.cards?.[0]?.element,
+              ...config.preview,
+              inPlace: process.argv.includes("--in-place"),
+            };
+            if (preview.inPlace && !revisions.has(id))
+              throw Error(`Install ${id} first or use the isolated preview`);
+            const result = await session.request(path, {
+              ...fields,
+              code: app.code,
+              preview,
+            });
             active.set(path, fields);
+            if (!result.path)
+              throw Error("Upgrade App Host to 0.3.0 for isolated previews");
+            const url = new URL(process.env.HA_URL || config.url);
+            url.pathname = "/" + result.path;
+            if (preview.inPlace) {
+              url.pathname = config.path;
+              url.searchParams.set("app-preview", result.path);
+            }
+            console.log(`[App Host] ${url}`);
             console.log(`[App Host] Fast Refresh: ${id}`);
             continue;
           }
@@ -144,8 +166,13 @@ async function main() {
     if (!dev) return;
     watcher = result;
     watcher.on("event", (event) => {
-      if (event.code === "ERROR")
+      if (event.code === "ERROR") {
         console.error("[App Host]", event.error.message);
+        for (const [path, fields] of active)
+          session
+            .request(path, { ...fields, error: event.error.message })
+            .catch((e) => console.error(e.message));
+      }
     });
     await new Promise((resolve) => {
       process.once("SIGINT", resolve);
