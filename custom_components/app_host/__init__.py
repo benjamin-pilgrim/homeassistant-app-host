@@ -7,7 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from aiohttp import web
-from homeassistant.components import frontend, panel_custom
+from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import KEY_HASS_USER, HomeAssistantView
 from homeassistant.components.lovelace import LOVELACE_DATA
 from homeassistant.helpers.event import async_track_time_interval
@@ -15,7 +15,7 @@ from homeassistant.helpers.service import async_register_admin_service
 
 from .deploy import Deploy
 from .discovery import scan
-from .preview import PreviewView, expire, remove
+from .preview import PreviewView, expire, modules_command, remove
 
 DOMAIN = "app_host"
 LOGGER = logging.getLogger(__name__)
@@ -237,6 +237,7 @@ async def async_setup(hass, config):
     hass.http.register_view(Asset(host))
     hass.http.register_view(Deploy(host))
     hass.http.register_view(PreviewView(host))
+    websocket_api.async_register_command(hass, modules_command)
     return True
 
 

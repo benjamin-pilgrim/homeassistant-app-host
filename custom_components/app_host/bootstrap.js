@@ -21,7 +21,77 @@ function asset(app, name) {
   return get(`assets/${app.id}/${app.revision}/${name}`);
 }
 
+const graphs = new Map();
+function dropGraph(id) {
+  const graph = graphs.get(id);
+  graphs.delete(id);
+  for (const item of graph?.files.values() ?? []) URL.revokeObjectURL(item.url);
+}
+
+async function updateGraph(app, graph) {
+  const old = graph.files;
+  const { files, changed } = await home.hass.callWS({
+    type: "app_host/modules",
+    app: app.sourceId,
+    revision: app.revision,
+    known: Object.fromEntries(
+      [...old].map(([name, item]) => [name, item.hash]),
+    ),
+  });
+  const available = new Set(files),
+    next = new Map(),
+    visiting = new Set();
+  // Native ESM binds import URLs at evaluation. Relink only parents of changed files.
+  function link(name) {
+    if (next.has(name)) return next.get(name).url;
+    if (!available.has(name) || visiting.has(name))
+      throw Error(`Missing or circular module: ${name}`);
+    visiting.add(name);
+    const prior = old.get(name);
+    const item = Object.hasOwn(changed, name) ? changed[name] : prior;
+    const urls = item.imports.map(([, , dep]) => link(dep));
+    visiting.delete(name);
+    if (item === prior && urls.every((url, i) => prior.urls[i] === url)) {
+      next.set(name, prior);
+      return prior.url;
+    }
+    let code = item.code;
+    for (let i = urls.length - 1; i >= 0; i--) {
+      const [start, end] = item.imports[i];
+      code = code.slice(0, start) + JSON.stringify(urls[i]) + code.slice(end);
+    }
+    const url = URL.createObjectURL(
+      new Blob([code], { type: "text/javascript" }),
+    );
+    next.set(name, { ...item, urls, url });
+    return url;
+  }
+  try {
+    const mod = await import(link(app.entryModule));
+    if (graphs.get(app.id) !== graph) throw Error("Preview closed");
+    graph.files = next;
+    for (const [name, item] of old)
+      if (next.get(name) !== item) URL.revokeObjectURL(item.url);
+    return mod;
+  } catch (error) {
+    for (const [name, item] of next)
+      if (old.get(name) !== item) URL.revokeObjectURL(item.url);
+    throw error;
+  }
+}
+
 async function load(app) {
+  if (app.entryModule) {
+    const graph = graphs.get(app.id) ?? {
+      files: new Map(),
+      pending: Promise.resolve(),
+    };
+    graphs.set(app.id, graph);
+    graph.pending = graph.pending
+      .catch(() => {})
+      .then(() => updateGraph(app, graph));
+    return graph.pending;
+  }
   const bytes = await (await asset(app, "entry")).arrayBuffer();
   const url = URL.createObjectURL(
     new Blob([bytes], { type: "text/javascript" }),
@@ -268,6 +338,8 @@ class AppElement extends HTMLElement {
 
 async function refresh() {
   const apps = await (await get("apps")).json();
+  for (const id of graphs.keys())
+    if (!apps.some((a) => a.id === id && a.entryModule)) dropGraph(id);
   for (const [id, old] of catalog) {
     if (!apps.some((a) => a.id === id && a.revision === old.revision)) {
       modules.delete(old);

@@ -6,16 +6,16 @@ import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { connect } from "./auth.mjs";
 import { randomUUID } from "node:crypto";
-import { fastRefresh } from "./refresh.mjs";
+import { fastRefresh, snapshot } from "./refresh.mjs";
 
 const help = `app-host dev | deploy | list
   dev      Preview React edits on a temporary dashboard (--in-place for appHost.path)
   deploy   Build once and publish
   list     Show installed apps and revisions
 Use HA_URL or package.json appHost.url. Sign in via the printed link
-or set HA_TOKEN for unattended deployment. Requires App Host >=0.3.0.`;
+or set HA_TOKEN for unattended deployment. Requires App Host >=0.4.0.`;
 
-function collect(output) {
+function collect(output, dev) {
   const apps = new Map();
   const used = new Set();
   function add(id, file, manifest) {
@@ -27,6 +27,11 @@ function collect(output) {
       (chunk.type !== "chunk" && typeof chunk.source === "undefined")
     )
       throw Error(`Missing bundle ${file}`);
+    if (dev) {
+      apps.set(id, { file, manifest });
+      used.add(file);
+      return;
+    }
     if (chunk.imports?.length || chunk.dynamicImports?.length)
       throw Error(`Bundle ${file} must be self-contained`);
     const code =
@@ -59,7 +64,10 @@ function collect(output) {
     }
   }
   const extra = Object.keys(output).filter(
-    (k) => !used.has(k) && !k.endsWith(".map"),
+    (k) =>
+      !used.has(k) &&
+      !k.endsWith(".map") &&
+      !(dev && output[k].type === "chunk"),
   );
   if (extra.length)
     throw Error(
@@ -81,6 +89,7 @@ async function main() {
   const session = await connect(process.env.HA_URL || config.url);
   let watcher;
   const active = new Map();
+  const snapshots = new Map();
   const dev = cmd === "dev";
   const sessionId = randomUUID();
   let heartbeat;
@@ -111,7 +120,7 @@ async function main() {
           if (result.status !== 0)
             throw Error("Type check failed; deployment skipped");
         }
-        for (const [id, app] of collect(output)) {
+        for (const [id, app] of collect(output, dev)) {
           if (dev) {
             if (!app.manifest) continue;
             const path = `preview/${id}`;
@@ -123,14 +132,23 @@ async function main() {
             };
             if (preview.inPlace && !revisions.has(id))
               throw Error(`Install ${id} first or use the isolated preview`);
+            const { files, delta } = await snapshot(
+              output,
+              app.file,
+              snapshots.get(id),
+            );
             const result = await session.request(path, {
               ...fields,
-              code: app.code,
+              delta,
               preview,
             });
+            snapshots.set(id, { files, revision: result.revision });
+            console.log(
+              `[App Host] ${Object.keys(delta.changed).join(", ")} (${Buffer.byteLength(JSON.stringify(delta))} bytes)`,
+            );
             active.set(path, fields);
             if (!result.path)
-              throw Error("Upgrade App Host to 0.3.0 for isolated previews");
+              throw Error("Upgrade App Host to 0.4.0 for module updates");
             const url = new URL(process.env.HA_URL || config.url);
             url.pathname = "/" + result.path;
             if (preview.inPlace) {
@@ -158,7 +176,7 @@ async function main() {
           session.request(path, fields).catch((e) => console.error(e.message));
       }, 30000);
     const result = await vite.build({
-      plugins: dev ? [await fastRefresh(sessionId), publish] : [publish],
+      plugins: dev ? [await fastRefresh(), publish] : [publish],
       build: dev
         ? { watch: {}, outDir: "dist-preview", minify: "esbuild" }
         : { watch: null },

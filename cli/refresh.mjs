@@ -2,10 +2,49 @@ import { transformAsync } from "@babel/core";
 import refresh from "react-refresh/babel";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
-import { relative, resolve } from "node:path";
+import { relative, resolve, posix } from "node:path";
+import { init, parse } from "es-module-lexer";
+
+export async function snapshot(output, entry, previous) {
+  await init;
+  const files = new Map(),
+    changed = Object.create(null),
+    visiting = new Set();
+  function visit(name) {
+    if (visiting.has(name)) throw Error(`Circular preview import: ${name}`);
+    if (files.has(name)) return;
+    const chunk = output[name];
+    if (chunk?.type !== "chunk") throw Error(`Missing preview module: ${name}`);
+    visiting.add(name);
+    const code = chunk.code;
+    let item = previous?.files.get(name);
+    if (item?.code !== code) {
+      const imports = [];
+      for (const { s, e, n, d } of parse(code)[0]) {
+        if (n === undefined) continue;
+        const dep = posix.normalize(posix.join(posix.dirname(name), n));
+        imports.push([d === -1 ? s - 1 : s, d === -1 ? e + 1 : e, dep]);
+      }
+      item = changed[name] = { code, imports };
+    }
+    for (const [, , dep] of item.imports) visit(dep);
+    visiting.delete(name);
+    files.set(name, item);
+  }
+  visit(entry);
+  return {
+    files,
+    delta: {
+      entry,
+      files: [...files.keys()],
+      changed,
+      parent: previous?.revision,
+    },
+  };
+}
 
 // Share one renderer and one family registry across successive private Blob imports.
-export async function fastRefresh(session) {
+export async function fastRefresh() {
   const require = createRequire(import.meta.url);
   const project = createRequire(resolve("package.json"));
   const names = [
@@ -41,13 +80,43 @@ export async function fastRefresh(session) {
   return {
     name: "app-host-fast-refresh",
     enforce: "pre",
+    outputOptions(options) {
+      const fileName = options.entryFileNames;
+      return {
+        ...options,
+        preserveModules: true,
+        inlineDynamicImports: false,
+        entryFileNames: (chunk) =>
+          chunk.isEntry
+            ? typeof fileName === "function"
+              ? fileName(chunk)
+              : fileName
+            : "modules/[name].js",
+      };
+    },
     resolveId(id) {
+      if (id === "app-host:runtime") return "\0app-host-runtime";
       if (names.includes(id)) return "\0preview:" + id;
     },
+    // The renderer is already bundled. Keep it out of Rollup's per-edit transforms.
+    generateBundle(_, output) {
+      for (const chunk of Object.values(output)) {
+        if (
+          chunk.type === "chunk" &&
+          chunk.facadeModuleId === "\0app-host-runtime"
+        )
+          chunk.code = runtime.outputFiles[0].text + "\n" + chunk.code;
+      }
+    },
     load(id) {
+      if (id === "\0app-host-runtime")
+        return `
+        export const libs=libraries;
+        export const {register,createSignatureFunctionForTransform:sig,performReactRefresh:appHostRefresh}=libs.refresh;
+      `;
       if (id.startsWith("\0preview:"))
         return {
-          code: `export default __appHostLibs[${JSON.stringify(id.slice(9))}];`,
+          code: `import {libs} from "app-host:runtime";export default libs[${JSON.stringify(id.slice(9))}];`,
           syntheticNamedExports: true,
         };
     },
@@ -68,22 +137,14 @@ export async function fastRefresh(session) {
         plugins: [[refresh, { skipEnvCheck: true }]],
       });
       const prefix = JSON.stringify(relative(process.cwd(), id) + " ");
-      return result.code
+      const code = result.code
         .replaceAll("$RefreshReg$(", `__appHostRegister(${prefix},`)
         .replaceAll("$RefreshSig$(", "__appHostSig(");
-    },
-    renderChunk(code, chunk) {
-      if (!chunk.isEntry) return;
       return `
-        const key=Symbol.for("app-host:${session}");
-        const __appHostLibs=window[key] ??= (()=>{${runtime.outputFiles[0].text}
-          return libraries;})();
-        const {register,createSignatureFunctionForTransform:__appHostSig,performReactRefresh:appHostRefresh}=__appHostLibs.refresh;
-        const registrations=[];
-        const __appHostRegister=(prefix,type,id)=>registrations.push([type,prefix+id]);
+        import {register as __register,sig as __appHostSig} from "app-host:runtime";
+        ${this.getModuleInfo(id)?.isEntry ? 'export {appHostRefresh} from "app-host:runtime";' : ""}
+        const __appHostRegister=(prefix,type,id)=>__register(type,prefix+id);
         ${code}
-        for(const pair of registrations) register(...pair);
-        export {appHostRefresh};
       `;
     },
   };
